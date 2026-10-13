@@ -1,114 +1,110 @@
-- # ChromBPNet Variant Analysis Pipeline
+# ChromBPNet Variant Analysis Pipeline
 
-  This pipeline automates the process of variant scoring, statistical filtering, and visualization using **ChromBPNet**. It allows for flexible analysis by manually specifying the model fold directory and the desired output location.
+Score variants with five ChromBPNet folds, calculate active allele quantile (AAQ), aggregate effect scores, and select variants using the effect/AAQ/peak-direction rule. P-values are reported separately and do not determine the primary significance call.
 
-  ## Prerequisites & Environment
+## Requirements
 
-  Ensure you have activated the Conda environment containing `chrombpnet`, `deepdish`, `logomaker`, and other dependencies.
+Activate a GPU-enabled ChromBPNet conda environment before running. The pipeline uses Bash, NVIDIA GPUs, TensorFlow, NumPy, pandas, pyfaidx, and the existing [variant-scorer](https://github.com/kundajelab/variant-scorer) installation. SHAP plots additionally require deepdish, matplotlib, and logomaker.
 
-  Bash
+Each model directory must contain all five folds:
 
-  ```
-  # Installation reference: https://github.com/kundajelab/chrombpnet
-  conda activate chrombpnet
-  ```
+```text
+models_dir/
+  fold_0/
+    models/chrombpnet_nobias.h5
+    auxiliary/filtered.peaks.bed
+  ...
+  fold_4/
+    models/chrombpnet_nobias.h5
+    auxiliary/filtered.peaks.bed
+```
 
-  ## Setup
+The filtered peak files must have narrowPeak columns, including the summit offset. Peak-reference prediction uses the 2,114-bp model input window and averages forward and reverse-complement predicted counts.
 
-  1. **Script Files**: Ensure the following three scripts are in the same directory:
+## Usage
 
-     - `run_analysis.sh` (Main control script)
-     - `filter_snps.py` (Statistical filtering & ensembling)
-     - `plot_snps.py` (Visualization & SHAP logo generation)
+The runner takes three arguments. The output directory basename is used as the model label:
 
-  2. **Permissions**: Make the main script executable:
+```bash
+conda activate chrombpnet
+export CHROMBPNET_SCORER=/path/to/variant-scorer/src
+export CHROMBPNET_GENOME=/path/to/hg38.fa
+export CHROMBPNET_CHROM_SIZES=/path/to/hg38.chrom.sizes
+bash run_analysis.sh variants.tsv /path/to/models/SMC /path/to/results/SMC
+```
 
-     Bash
+The genome requires its FASTA index (`.fai`). The variant input is a headerless TSV with chromosome, 1-based position, reference allele, alternate allele, and variant ID:
 
-     ```
-     chmod +x run_analysis.sh
-     ```
+```text
+chr1	2320766	C	T	rs36096196
+chr1	3409348	C	A	rs2493298
+```
 
-  3. **Configuration**: Open `run_analysis.sh` and verify that the following global paths match your server environment:
+Other environment overrides are `CHROMBPNET_PYTHON`, `CHROMBPNET_GPU_MAX_USED_MB` (default 2000), and `CHROMBPNET_PEAK_BATCH_SIZE` (default 64). Set `CHROMBPNET_SKIP_SHAP=1` to skip SHAP and plots, or `CHROMBPNET_SKIP_PLOTS=1` to skip only plots. GPU selection respects `CUDA_VISIBLE_DEVICES`.
 
-     - `CHROM_SIZE`: Path to `hg38.chrom.sizes`.
-     - `GENOME_FA`: Path to `hg38.fa`.
-     - `SCORER_PATH`: Path to the `variant-scorer/src` directory (containing `variant_shap.py`).
+## AAQ and primary significance
 
-  ## Usage
+For each variant and fold:
 
-  The pipeline now requires **four** arguments to provide maximum flexibility:
+```text
+active_counts = max(allele1_pred_counts, allele2_pred_counts)
+AAQ = max(1/N, count(peak_pred_counts < active_counts) / N)
+```
 
-  Bash
+Here N is the number of valid peaks in that fold's full filtered peak reference. Ties use a strict less-than comparison. Ensemble AAQ is the arithmetic mean of the five fold AAQs; ensemble logfc is the mean signed log2(allele2_counts / allele1_counts).
 
-  ```
-  ./run_analysis.sh <snp_file> <cell_type> <models_dir> <output_dir>
-  ```
+The significance rule is exactly:
 
-  ### Arguments:
+```sql
+ABS(logfc) >= 0.25
+AND active_allele_quantile >= 0.05
+AND (in_peak = TRUE OR (in_peak = FALSE AND logfc > 0))
+```
 
-  1. **`snp_file`**: Path to the list of variants to score.
-  2. **`cell_type`**: A label for the cell type (used for naming folders and plot titles).
-  3. **`models_dir`**: The parent directory containing the 5-fold models.
-     - *Structure expected*: `<models_dir>/fold_0/models/chrombpnet_nobias.h5` (up to fold_4).
-  4. **`output_dir`**: The root directory where results will be saved.
+`in_peak` means the variant reference span `[POS-1, POS-1+len(allele1))` overlaps the union of the five model-specific filtered peak sets. All thresholds are inclusive. No P-value or FDR threshold is added. The absolute value is taken **after averaging signed logfc**, so opposing fold effects can cancel.
 
-  ### Example:
+IPS uses a different aggregation:
 
-  Bash
+```text
+IPS = mean(abs(fold logfc)) * mean(fold JSD) * mean(fold AAQ)
+```
 
-  ```
-  ./run_analysis.sh my_snps.txt SMC /nfs/data/models/SMC_v1 /home/user/project/results
-  ```
+`IPS.pval` and `abs_logfc_x_jsd.pval` are informational upper-tail empirical P-values from matched five-fold shuffled backgrounds, using `(1 + number of background scores >= observed) / (N_background + 1)`. Background rows must match across folds by variant, coordinates, alleles, and random seed. If no background files exist, these P-value columns are omitted; partial backgrounds cause failure.
 
-  ------
+## Outputs
 
-  ## Input File Format
+```text
+output_dir/
+  fold_0.variant_scores.tsv          # Existing scorer outputs, through fold_4
+  fold_0.peak_scores.tsv             # Full peak-reference count predictions
+  fold_0.peak_scores.tsv.json        # Cache signatures and checksum
+  fold_0.AAQ.tsv                     # Per-fold variant AAQ
+  MODEL_ensemble_scores.tsv          # All variants, including AAQ and significant
+  MODEL_sig_hits.tsv                 # Variants passing the primary rule
+  MODEL_provenance.json              # Definitions, source hashes, and counts
+  plots/                            # Optional variant profiles and SHAP logos
+```
 
-  The SNP file must be a tab-separated (TSV) file with **no header**, containing these 5 columns:
+The runner publishes an ensemble only after all five folds succeed. Missing folds, inconsistent variants, non-finite scores, or mismatched backgrounds fail explicitly. Peak-reference caches are verified against model/reference signatures and output checksums. Scoring caches are invalidated when their recorded inputs change. Old output files may remain after a failed rerun; check the exit status and provenance before using results.
 
-  Plaintext
+Existing scores can be summarized without GPU inference:
 
-  ```
-  chr1    2320766    C    T    rs36096196
-  chr1    3409348    C    A    rs2493298
-  ```
+```bash
+python filter_snps.py -d scores -c MODEL -o results -m /path/to/models
+```
 
-  - **Columns**: Chromosome, Position (1-based), Ref Allele, Alt Allele, Variant ID.
+By default, this uses `fold_N.peak_scores.tsv` in the score directory. To reuse an external verified peak cache, add `--peak-predictions-dir DIR`; this expects `fold_N.tsv.gz` and companion `fold_N.json` provenance files.
 
-  ------
+## Validation
 
-  ## Output Structure
+```bash
+python -m unittest discover -s . -p 'test_*.py' -v
+bash -n run_analysis.sh
+```
 
-  Results are organized within your specified `<output_dir>` under a subfolder named after the `<cell_type>`.
+Tests cover AAQ ties and its minimum quantile, threshold inclusivity, direction outside peaks, half-open interval boundaries, reference-allele spans, fold cancellation, reordered variants, and missing folds. Peak inference can be checked with `score_peaks.py --benchmark-batches 1` and its required model/reference arguments; benchmark mode does not publish a partial reference. Inference first checks predictions for up to 16 variants against stored allele counts.
 
-  Plaintext
+## References
 
-  ```
-  <output_dir>/
-  └── <cell_type>/
-      ├── fold_0/ ... fold_4/         # Raw scoring & SHAP outputs per fold
-      ├── <cell_type>_ensemble_scores.tsv  # Mean/Std scores across all 5 folds
-      ├── <cell_type>_sig_hits.tsv         # Filtered significant SNPs
-      └── plots/                           # Visualization PDFs
-          ├── rs36096196.pdf
-          └── ...
-  ```
-
-  ------
-
-  ## Key Output Files
-
-  - **`\*_ensemble_scores.tsv`**: Contains averaged metrics across the 5 folds, including `logFC`, `JSD` (Jensen-Shannon Divergence), and the combined score `abs_logfc_x_jsd`.
-  - **`\*_sig_hits.tsv`**: A filtered subset of the ensemble scores (typically filtered by p-value and effect size).
-  - **`plots/\*.pdf`**: Detailed visualizations for each variant, including:
-    1. **Predicted Tracks**: Chromatin accessibility profiles for Ref vs. Alt alleles.
-    2. **SHAP Logos**: Sequence importance motifs for both Ref and Alt alleles to visualize motif disruption.
-
-  ------
-
-  ## References
-
-  - **ChromBPNet**: https://github.com/kundajelab/chrombpnet
-  - **Variant-scorer**: https://github.com/kundajelab/variant-scorer
-  - **Paper**: Nair, S., et al. (2022). *"ChromBPNet: A method to correct biases in chromatin accessibility data."*
+- [ChromBPNet](https://github.com/kundajelab/chrombpnet)
+- [Variant-scorer](https://github.com/kundajelab/variant-scorer)

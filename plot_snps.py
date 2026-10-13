@@ -34,7 +34,7 @@ def plot_single_variant(args_tuple):
         a2_pred = a2_pred_single[center_pred-flank:center_pred+flank]
 
         if a1_shap.size == 0 or a1_pred.size == 0:
-            print(f"Error: {variant_id} 切片为空! 检查数据形状: SHAP={a1_shap_single.shape}")
+            print(f"Error: {variant_id} empty! check dataframe: SHAP={a1_shap_single.shape}")
             return
 
         v_min = np.nanmin([np.nanmin(a1_shap), np.nanmin(a2_shap)])
