@@ -2,15 +2,19 @@ import pandas as pd
 import numpy as np
 import os
 import h5py
-import deepdish as dd
+try:
+    import hdf5plugin  # Register Blosc filters used by archived Deepdish files.
+except ImportError:
+    pass
 import argparse
+import matplotlib
+matplotlib.use("Agg")
 from matplotlib import pyplot as plt
 from matplotlib.pyplot import figure
 import logomaker
 from multiprocessing import Pool
 
-import matplotlib
-matplotlib.use('Agg')
+plt.rcParams.update({'xtick.labelsize': 15, 'ytick.labelsize': 15})
 
 def softmax(x, temp=1):
     norm_x = x - np.max(x, axis=1, keepdims=True)
@@ -21,6 +25,8 @@ def plot_single_variant(args_tuple):
     row, a1_pred_single, a2_pred_single, a1_shap_single, a2_shap_single, output_dir, cluster_name = args_tuple
     
     variant_id = row['variant_id']
+    if os.path.basename(str(variant_id)) != str(variant_id):
+        raise ValueError(f"Invalid variant ID for a plot filename: {variant_id}")
     outfile = os.path.join(output_dir, f"{variant_id}.pdf")
 
     center_shap = a1_shap_single.shape[0] // 2
@@ -34,8 +40,7 @@ def plot_single_variant(args_tuple):
         a2_pred = a2_pred_single[center_pred-flank:center_pred+flank]
 
         if a1_shap.size == 0 or a1_pred.size == 0:
-            print(f"Error: {variant_id} empty! check dataframe: SHAP={a1_shap_single.shape}")
-            return
+            raise ValueError(f"Empty profile for {variant_id}")
 
         v_min = np.nanmin([np.nanmin(a1_shap), np.nanmin(a2_shap)])
         v_max = np.nanmax([np.nanmax(a1_shap), np.nanmax(a2_shap)])
@@ -47,18 +52,18 @@ def plot_single_variant(args_tuple):
         x = np.arange(-flank, flank)
         c = np.zeros(flank * 2)
 
-        fig = figure(figsize=(20, 9))
+        fig = figure(figsize=(21, 11))
         
         # Plot 1: Profile Prediction
         ax1 = fig.add_subplot(311)
         ax1.plot(x, c, color='black')
         ax1.axvline(x=0, color='black', ls='--', linewidth=1)
         ax1.set_xlim(-flank, flank)
-        ax1.set_title(f"{variant_id} ({row['ref_allele']}/{row['alt_allele']}) --- {cluster_name}", fontsize=18, weight='bold')
+        ax1.set_title(f"{variant_id} ({row['ref_allele']}/{row['alt_allele']}) --- {cluster_name}", fontsize=21, weight='bold')
         
         ax1.plot(x, a1_pred, color='royalblue', label=f"Ref ({row['ref_allele']})")
         ax1.plot(x, a2_pred, color='firebrick', label=f"Alt ({row['alt_allele']})")
-        ax1.legend(prop={'size': 14}, loc='upper right')
+        ax1.legend(prop={'size': 16}, loc='upper right')
 
         # Plot 2: Ref SHAP Logo
         ax2 = fig.add_subplot(312)
@@ -70,7 +75,7 @@ def plot_single_variant(args_tuple):
         ticks = range(0, (flank * 2) + 1, 50)
         logo1.ax.set_xticks(ticks)
         logo1.ax.set_xticklabels([str(i-flank) for i in ticks])
-        ax2.text(0.98, 0.90, "Ref SHAP", transform=ax2.transAxes, size=14, weight='bold', ha='right', bbox=dict(facecolor='white', alpha=0.8))
+        ax2.text(0.98, 0.90, "Ref SHAP", transform=ax2.transAxes, size=16, weight='bold', ha='right', bbox=dict(facecolor='white', alpha=0.8))
 
         # Plot 3: Alt SHAP Logo
         ax3 = fig.add_subplot(313)
@@ -81,14 +86,14 @@ def plot_single_variant(args_tuple):
         
         logo2.ax.set_xticks(ticks)
         logo2.ax.set_xticklabels([str(i-flank) for i in ticks])
-        ax3.text(0.98, 0.90, "Alt SHAP", transform=ax3.transAxes, size=14, weight='bold', ha='right', bbox=dict(facecolor='white', alpha=0.8))
+        ax3.text(0.98, 0.90, "Alt SHAP", transform=ax3.transAxes, size=16, weight='bold', ha='right', bbox=dict(facecolor='white', alpha=0.8))
 
         plt.subplots_adjust(hspace=0.4)
         plt.savefig(outfile, format='pdf')
         plt.close(fig)
         
     except Exception as e:
-        print(f"Error plotting {variant_id}: {str(e)}")
+        raise RuntimeError(f"Error plotting {variant_id}") from e
 
 def main():
     parser = argparse.ArgumentParser()
@@ -96,10 +101,17 @@ def main():
     parser.add_argument("-d", "--base_dir", required=True)
     parser.add_argument("-c", "--cluster", required=True)
     parser.add_argument("-o", "--output_dir", required=True)
+    parser.add_argument("-j", "--cpus", type=int, default=int(os.getenv("CHROMBPNET_CPUS", "8")))
     args = parser.parse_args()
+    if args.cpus < 1:
+        parser.error("--cpus must be positive")
 
-    shap_inputs = pd.read_table(args.snp_file, names=['chr', 'pos', 'ref_allele', 'alt_allele', 'variant_id'])
-    
+    shap_inputs = pd.read_table(args.snp_file, names=['chr', 'pos', 'ref_allele', 'alt_allele', 'variant_id'],
+                                dtype={'variant_id': str}, keep_default_na=False).set_index('variant_id', drop=False)
+    scores = pd.read_table(os.path.join(args.base_dir, "fold_0.variant_scores.tsv"),
+                           dtype={'variant_id': str}, keep_default_na=False)
+    shap_inputs = shap_inputs.loc[scores.variant_id].reset_index(drop=True)
+
     print(f"Loading data from {args.base_dir}")
     folds = [f"fold_{i}" for i in range(5)]
     
@@ -122,19 +134,23 @@ def main():
                 preds_a1.append(c1 * softmax(p1))
                 preds_a2.append(c2 * softmax(p2))
 
-            shap_data = dd.io.load(shap_file)
-            alleles = np.array(shap_data['alleles'])
-            
-            seq_shap = np.array(shap_data['projected_shap']['seq'])
-            seq_shap = np.transpose(seq_shap, (0, 2, 1))
-            
+            with h5py.File(shap_file, 'r') as h:
+                alleles = h['alleles'][:]
+                ids = h['variant_ids']
+                if h5py.check_string_dtype(ids.dtype) is not None:
+                    expected = np.tile(shap_inputs.variant_id.to_numpy(), 2)
+                    if not np.array_equal(ids.asstr()[:], expected):
+                        raise ValueError(f"SHAP variant order differs in {fold}")
+                seq_shap = h['projected_shap/seq'][:].transpose(0, 2, 1)
+                if len(c1) != len(shap_inputs) or len(seq_shap) != len(shap_inputs) * 2:
+                    raise ValueError(f"Incomplete predictions or SHAP scores in {fold}")
+
             shaps_a1.append(seq_shap[alleles == 0])
             shaps_a2.append(seq_shap[alleles == 1])
             valid_count += 1
 
-    if valid_count == 0:
-        print("Error: No valid H5 files found in the directory.")
-        return
+    if valid_count != 5:
+        raise ValueError("All five prediction and counts SHAP files are required")
 
     print(f"Ensembling {valid_count} folds...")
     a1_pred_mean = np.mean(preds_a1, axis=0)
@@ -145,7 +161,7 @@ def main():
     os.makedirs(args.output_dir, exist_ok=True)
     
     tasks = []
-    for idx in range(min(len(shap_inputs), a1_shap_mean.shape[0])):
+    for idx in range(len(shap_inputs)):
         tasks.append((
             shap_inputs.iloc[idx], 
             a1_pred_mean[idx], a2_pred_mean[idx], 
@@ -153,8 +169,8 @@ def main():
             args.output_dir, args.cluster
         ))
     
-    print(f"Generating {len(tasks)} plots using 20 cores...")
-    with Pool(20) as p: 
+    print(f"Generating {len(tasks)} plots using up to {args.cpus} CPUs...")
+    with Pool(min(args.cpus, len(tasks))) as p:
         p.map(plot_single_variant, tasks)
         
     print("Done.")

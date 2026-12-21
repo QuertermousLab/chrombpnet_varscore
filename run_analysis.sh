@@ -1,42 +1,94 @@
 #!/usr/bin/env bash
 # Score all five folds, calibrate AAQ, and apply the effect/AAQ/peak rule.
 set -euo pipefail
-if (( $# != 3 )); then
-    echo "Usage: bash $0 <snp_file> <models_dir> <output_dir>" >&2
-    exit 2
-fi
+
+usage() {
+    echo "Usage: bash $0 [-j|--cpus N] [--engine NAME] [--device cuda|cpu] <snp_file> <models_dir> <output_dir>"
+    echo "Defaults: --engine jax --device cuda --cpus 8"
+    exit "${1:-2}"
+}
+
+cpus=${CHROMBPNET_CPUS:-8}
+engine=${CHROMBPNET_ENGINE:-jax}
+device=${CHROMBPNET_DEVICE:-cuda}
+options=$(getopt -o j:h -l cpus:,engine:,device:,help -- "$@") || usage
+eval "set -- $options"
+while true; do
+    case "$1" in
+        -j|--cpus) cpus=$2 ;;
+        --engine) engine=$2 ;;
+        --device) device=$2 ;;
+        -h|--help) usage 0 ;;
+        --) shift; break ;;
+        *) usage ;;
+    esac
+    shift 2
+done
+(( $# == 3 )) || usage
+[[ $cpus =~ ^[1-9][0-9]*$ && ( $device == cpu || $device == cuda ) ]] || usage
+case "$engine" in
+    jax|tensorflow) extensions=(keras h5 hdf5) ;;
+    pytorch) extensions=(pt h5 hdf5) ;;
+    tensorflow-old) extensions=(h5 hdf5) ;;
+    *) echo "Unknown engine: $engine" >&2; exit 2 ;;
+esac
+
 snp_file=$1
 models_dir=$2
-output_dir=$3
+mkdir -p -- "$3"
+output_dir=$(cd -- "$3" && pwd)
 label=$(basename -- "$output_dir")
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 python_bin=${CHROMBPNET_PYTHON:-python}
-scorer=${CHROMBPNET_SCORER:-/nfs/baldar/quanyiz/app/variant-scorer/src}
-genome=${CHROMBPNET_GENOME:-/nfs/baldar/quanyiz/genome/hg38/hg38.fa}
-chrom_sizes=${CHROMBPNET_CHROM_SIZES:-/nfs/baldar/quanyiz/genome/hg38/hg38.chrom.sizes}
+genome_root="$HOME/baldar/genome/hg38"
+[[ -d $genome_root ]] || genome_root="$HOME/genome/hg38"
+genome=${CHROMBPNET_GENOME:-$genome_root/hg38.fa}
+chrom_sizes=${CHROMBPNET_CHROM_SIZES:-$genome_root/hg38.chrom.sizes}
 threshold=${CHROMBPNET_GPU_MAX_USED_MB:-2000}
-[[ $threshold =~ ^[0-9]+$ ]] || exit 2
-mkdir -p -- "$output_dir"
-for path in "$snp_file" "$genome" "$chrom_sizes" "$scorer/variant_scoring.py" "$script_dir/score_peaks.py"; do
+peak_batch=${CHROMBPNET_PEAK_BATCH_SIZE:-64}
+[[ $threshold =~ ^[0-9]+$ && $peak_batch =~ ^[1-9][0-9]*$ ]] || usage
+
+for path in "$snp_file" "$genome" "$genome.fai" "$chrom_sizes"; do
     [[ -r $path && -s $path ]] || { echo "Missing required input: $path" >&2; exit 1; }
 done
+models=()
 for fold in {0..4}; do
-    for rel in models/chrombpnet_nobias.h5 auxiliary/filtered.peaks.bed; do
-        [[ -s $models_dir/fold_$fold/$rel ]] || { echo "Missing fold input: $fold/$rel" >&2; exit 1; }
+    dir="$models_dir/fold_$fold"
+    for ext in "${extensions[@]}"; do
+        model="$dir/models/chrombpnet_nobias.$ext"
+        if [[ -s $model ]]; then
+            models+=("$model")
+            break
+        fi
     done
+    [[ -s $dir/auxiliary/filtered.peaks.bed && -n ${models[$fold]:-} ]] || {
+        echo "Missing $engine model or filtered peaks in $dir" >&2
+        exit 1
+    }
 done
-mapfile -t gpus < <(nvidia-smi --query-gpu=index --format=csv,noheader)
-(( ${#gpus[@]} > 0 )) || { echo 'No GPUs found' >&2; exit 1; }
-if [[ ${CUDA_VISIBLE_DEVICES+x} ]]; then
-    allowed=0
-    visible=",${CUDA_VISIBLE_DEVICES// /},"
-    for gpu in "${gpus[@]}"; do
-        uuid=$(nvidia-smi --id="$gpu" --query-gpu=uuid --format=csv,noheader)
-        if [[ $visible == *",$gpu,"* || $visible == *",$uuid,"* ]]; then allowed=$((allowed + 1)); fi
-    done
-    (( allowed > 0 )) || { echo 'No GPUs permitted by CUDA_VISIBLE_DEVICES' >&2; exit 1; }
-fi
-declare -A jobs=()
+
+cpu_list=$("$python_bin" -c 'import os, sys; print(",".join(map(str, sorted(os.sched_getaffinity(0))[:int(sys.argv[1])])))' "$cpus")
+taskset -pc "$cpu_list" "$$" >/dev/null
+export OMP_NUM_THREADS="$cpus" OPENBLAS_NUM_THREADS="$cpus" MKL_NUM_THREADS="$cpus"
+export NUMBA_NUM_THREADS="$cpus" NUMEXPR_NUM_THREADS="$cpus" TF_NUM_INTRAOP_THREADS="$cpus"
+export TF_NUM_INTEROP_THREADS=1 XLA_PYTHON_CLIENT_PREALLOCATE=false MPLBACKEND=Agg
+echo "Scoring with $engine on $device, CPU limit $cpus ($cpu_list)"
+extra=()
+if [[ ${CHROMBPNET_SKIP_SHAP:-0} == 1 ]]; then extra+=(--skip-shap); fi
+run_fold() {
+    local fold=$1 gpu=$2 prefix="$output_dir/fold_$1"
+    export CUDA_VISIBLE_DEVICES="${gpu%cpu}"
+    "$python_bin" -u "$script_dir/score_variants.py" --engine "$engine" --device "$device" --cpus "$cpus" \
+        --variants "$snp_file" --model "${models[$fold]}" --genome "$genome" --chrom-sizes "$chrom_sizes" \
+        --peaks "$models_dir/fold_$fold/auxiliary/filtered.peaks.bed" --prefix "$prefix" \
+        --batch-size "$peak_batch" "${extra[@]}" > "$prefix.scoring.log" 2>&1 || {
+        echo "Fold $fold failed. See $prefix.scoring.log" >&2
+        return 1
+    }
+    echo "Completed fold $fold on device $gpu"
+}
+
+declare -A jobs=() allowed=()
 failed=false
 reap() {
     local gpu pid
@@ -48,63 +100,46 @@ reap() {
         fi
     done
 }
-run_fold() {
-    local fold=$1 gpu=$2 prefix model peaks signature
-    prefix="$output_dir/fold_$fold"
-    model="$models_dir/fold_$fold/models/chrombpnet_nobias.h5"
-    peaks="$models_dir/fold_$fold/auxiliary/filtered.peaks.bed"
-    export CUDA_VISIBLE_DEVICES=$gpu
-    signature=$(sha256sum "$snp_file" "$model" "$scorer/variant_scoring.py" "$scorer/utils/helpers.py" "$scorer/generators/variant_generator.py" "$chrom_sizes" "$genome.fai" | sha256sum)
-    if [[ ! -s $prefix.scoring.complete ]] || [[ $(cat "$prefix.scoring.complete") != "$signature" ]] ||
-       [[ ! -s $prefix.variant_scores.tsv || ! -s $prefix.variant_scores.shuffled.tsv || ! -s $prefix.variant_predictions.h5 ]]; then
-        # The scorer may reuse a shuffled TSV; never reuse it after a signature change.
-        if [[ -e $prefix.variant_scores.shuffled.tsv ]]; then
-            mv -- "$prefix.variant_scores.shuffled.tsv" "$prefix.variant_scores.shuffled.tsv.before_$(date +%s%N)"
+
+if [[ $device == cpu ]]; then
+    export JAX_PLATFORMS=cpu
+    for fold in {0..4}; do run_fold "$fold" cpu; done
+else
+    # Match numeric CUDA masks to the device indices reported by nvidia-smi.
+    export CUDA_DEVICE_ORDER=PCI_BUS_ID
+    visible=${CUDA_VISIBLE_DEVICES-}
+    visible=",${visible// /},"
+    while IFS=, read -r gpu uuid; do
+        uuid=${uuid// /}
+        if [[ ! ${CUDA_VISIBLE_DEVICES+x} || $visible == *",$gpu,"* || $visible == *",$uuid,"* ]]; then
+            allowed[$gpu]=1
         fi
-        "$python_bin" -u "$scorer/variant_scoring.py" -l "$snp_file" -g "$genome" -m "$model" \
-            -o "$prefix" -s "$chrom_sizes" -sc chrombpnet > "$prefix.scoring.log" 2>&1
-        [[ -s $prefix.variant_scores.tsv && -s $prefix.variant_scores.shuffled.tsv && -s $prefix.variant_predictions.h5 ]]
-        printf '%s\n' "$signature" > "$prefix.scoring.complete"
-    fi
-    "$python_bin" -u "$script_dir/score_peaks.py" --model "$model" --peaks "$peaks" \
-        --variants "$prefix.variant_scores.tsv" --genome "$genome" --chrom-sizes "$chrom_sizes" \
-        --output "$prefix.peak_scores.tsv" --batch-size "${CHROMBPNET_PEAK_BATCH_SIZE:-64}" > "$prefix.peak_scoring.log" 2>&1
-    if [[ ${CHROMBPNET_SKIP_SHAP:-0} != 1 ]]; then
-        signature=$(sha256sum "$snp_file" "$model" "$scorer/variant_shap.py" | sha256sum)
-        if [[ ! -s $prefix.shap.complete ]] || [[ $(cat "$prefix.shap.complete") != "$signature" ]] || [[ ! -s $prefix.variant_shap.counts.h5 ]]; then
-            "$python_bin" -u "$scorer/variant_shap.py" -l "$snp_file" -g "$genome" -m "$model" \
-                -o "$prefix" -s "$chrom_sizes" -sc chrombpnet > "$prefix.shap.log" 2>&1
-            [[ -s $prefix.variant_shap.counts.h5 ]]
-            printf '%s\n' "$signature" > "$prefix.shap.complete"
-        fi
-    fi
-    echo "Completed fold $fold on GPU $gpu"
-}
-for fold in {0..4}; do
-    selected=''
-    while [[ -z $selected ]]; do
-        reap
+    done < <(nvidia-smi --query-gpu=index,uuid --format=csv,noheader)
+    (( ${#allowed[@]} )) || { echo "No permitted GPUs. Check CUDA_VISIBLE_DEVICES." >&2; exit 1; }
+    for fold in {0..4}; do
+        selected=''
+        while [[ -z $selected ]]; do
+            reap
+            [[ $failed == false ]] || break
+            memory=$(nvidia-smi --query-gpu=index,memory.used --format=csv,noheader,nounits)
+            while IFS=, read -r gpu used; do
+                used=${used// /}
+                [[ -n ${allowed[$gpu]:-} && -z ${jobs[$gpu]:-} ]] || continue
+                if [[ $used =~ ^[0-9]+$ ]] && (( used < threshold )); then selected=$gpu; break; fi
+            done <<< "$memory"
+            [[ -n $selected ]] || sleep 10
+        done
         [[ $failed == false ]] || break
-        while IFS=, read -r gpu used; do
-            gpu=${gpu//[[:space:]]/}; used=${used//[[:space:]]/}
-            if [[ ${CUDA_VISIBLE_DEVICES+x} ]]; then
-                uuid=$(nvidia-smi --id="$gpu" --query-gpu=uuid --format=csv,noheader)
-                visible=",${CUDA_VISIBLE_DEVICES// /},"
-                [[ $visible == *",$gpu,"* || $visible == *",$uuid,"* ]] || continue
-            fi
-            if [[ $used =~ ^[0-9]+$ && -z ${jobs[$gpu]:-} ]] && (( used < threshold )); then selected=$gpu; break; fi
-        done < <(nvidia-smi --query-gpu=index,memory.used --format=csv,noheader,nounits)
-        [[ -n $selected ]] || sleep 10
+        run_fold "$fold" "$selected" &
+        jobs[$selected]=$!
     done
-    [[ $failed == false ]] || break
-    (set -e; run_fold "$fold" "$selected") &
-    jobs[$selected]=$!
-done
-for gpu in "${!jobs[@]}"; do
-    if ! wait "${jobs[$gpu]}"; then failed=true; fi
-done
-[[ $failed == false ]] || { echo 'A fold failed; ensemble was not published. See fold logs.' >&2; exit 1; }
+    for gpu in "${!jobs[@]}"; do
+        if ! wait "${jobs[$gpu]}"; then failed=true; fi
+    done
+fi
+[[ $failed == false ]] || { echo 'A fold failed. No new ensemble was published.' >&2; exit 1; }
 "$python_bin" -u "$script_dir/filter_snps.py" -d "$output_dir" -c "$label" -o "$output_dir" -m "$models_dir"
 if [[ ${CHROMBPNET_SKIP_SHAP:-0} != 1 && ${CHROMBPNET_SKIP_PLOTS:-0} != 1 ]]; then
-    "$python_bin" -u "$script_dir/plot_snps.py" -s "$snp_file" -d "$output_dir" -c "$label" -o "$output_dir/plots"
+    "$python_bin" -u "$script_dir/plot_snps.py" -s "$snp_file" -d "$output_dir" -c "$label" \
+        -o "$output_dir/plots" --cpus "$cpus"
 fi

@@ -79,7 +79,10 @@ def mean_filter_sig_snp(base_dir, cluster_name, output_dir, models_dir, peak_pre
             meta = json.loads(meta_path.read_text())
             if meta['output_sha256'] != fingerprint(pred_path)['sha256']:
                 raise ValueError(f'Peak cache checksum mismatch: {pred_path}')
-            model_path = models / f'fold_{fold}/models/chrombpnet_nobias.h5'
+            model_name = Path(meta.get('model_path', 'chrombpnet_nobias.h5')).name
+            if model_name not in {f'chrombpnet_nobias.{ext}' for ext in ('keras', 'h5', 'hdf5', 'pt')}:
+                raise ValueError(f'Invalid peak cache model: {model_name}')
+            model_path = models / f'fold_{fold}/models' / model_name
             signed = {str(Path(k).resolve()): v for k, v in meta['signature'].items()}
             for path in [model_path, peak_path]:
                 if signed.get(str(path.resolve())) != fingerprint(path)['sha256']:

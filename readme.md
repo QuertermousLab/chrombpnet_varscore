@@ -4,18 +4,18 @@ Score variants with five ChromBPNet folds, calculate active allele quantile (AAQ
 
 ## Requirements
 
-Activate a GPU-enabled ChromBPNet conda environment before running. The pipeline uses Bash, NVIDIA GPUs, TensorFlow, NumPy, pandas, pyfaidx, and the existing [variant-scorer](https://github.com/kundajelab/variant-scorer) installation. SHAP plots additionally require deepdish, matplotlib, and logomaker.
+Activate `chrombpnet-jax` from the [QuertermousLab fork](https://github.com/QuertermousLab/chrombpnet-refactor). The runner uses native JAX prediction and counts DeepSHAP. It reads both new `.keras` checkpoints and legacy `.h5` checkpoints, preferring `.keras` when both exist. The same model supplies variant and peak scores.
 
 Each model directory must contain all five folds:
 
 ```text
 models_dir/
   fold_0/
-    models/chrombpnet_nobias.h5
+    models/chrombpnet_nobias.keras
     auxiliary/filtered.peaks.bed
   ...
   fold_4/
-    models/chrombpnet_nobias.h5
+    models/chrombpnet_nobias.keras
     auxiliary/filtered.peaks.bed
 ```
 
@@ -23,15 +23,16 @@ The filtered peak files must have narrowPeak columns, including the summit offse
 
 ## Usage
 
-The runner takes three arguments. The output directory basename is used as the model label:
+The runner uses the output directory basename as the model label. Genome overrides are optional when hg38 is in `~/baldar/genome/hg38` or `~/genome/hg38`.
 
 ```bash
-conda activate chrombpnet
-export CHROMBPNET_SCORER=/path/to/variant-scorer/src
+conda activate chrombpnet-jax
 export CHROMBPNET_GENOME=/path/to/hg38.fa
 export CHROMBPNET_CHROM_SIZES=/path/to/hg38.chrom.sizes
 bash run_analysis.sh variants.tsv /path/to/models/SMC /path/to/results/SMC
 ```
+
+The defaults are `--engine jax --device cuda --cpus 8`. Use `-j 4` or `--cpus 4` to limit scoring and plot workers. Use `--device cpu` for CPU-only inference. Other engines require their corresponding refactor environments. Equivalent environment variables are `CHROMBPNET_ENGINE`, `CHROMBPNET_DEVICE` and `CHROMBPNET_CPUS`.
 
 The genome requires its FASTA index (`.fai`). The variant input is a headerless TSV with chromosome, 1-based position, reference allele, alternate allele, and variant ID:
 
@@ -41,6 +42,8 @@ chr1	3409348	C	A	rs2493298
 ```
 
 Other environment overrides are `CHROMBPNET_PYTHON`, `CHROMBPNET_GPU_MAX_USED_MB` (default 2000), and `CHROMBPNET_PEAK_BATCH_SIZE` (default 64). Set `CHROMBPNET_SKIP_SHAP=1` to skip SHAP and plots, or `CHROMBPNET_SKIP_PLOTS=1` to skip only plots. GPU selection respects `CUDA_VISIBLE_DEVICES`.
+
+The background samples 10 × the number of variants with replacement, with seed 1234 for sampling and shuffling. Each fold uses identical variant and seed pairs. Counts DeepSHAP uses 20 dinucleotide references and a fixed seed of 1234. Archived SHAP plots can differ because the legacy scorer drew unseeded references. SHAP values do not enter the significance rule.
 
 ## AAQ and primary significance
 
@@ -75,7 +78,8 @@ IPS = mean(abs(fold logfc)) * mean(fold JSD) * mean(fold AAQ)
 
 ```text
 output_dir/
-  fold_0.variant_scores.tsv          # Existing scorer outputs, through fold_4
+  fold_0.variant_scores.tsv          # Allele count and profile effects, through fold_4
+  fold_0.variant_scores.shuffled.tsv # Matched background for empirical tests
   fold_0.peak_scores.tsv             # Full peak-reference count predictions
   fold_0.peak_scores.tsv.json        # Cache signatures and checksum
   fold_0.AAQ.tsv                     # Per-fold variant AAQ
@@ -102,7 +106,7 @@ python -m unittest discover -s . -p 'test_*.py' -v
 bash -n run_analysis.sh
 ```
 
-Tests cover AAQ ties and its minimum quantile, threshold inclusivity, direction outside peaks, half-open interval boundaries, reference-allele spans, fold cancellation, reordered variants, and missing folds. Peak inference can be checked with `score_peaks.py --benchmark-batches 1` and its required model/reference arguments; benchmark mode does not publish a partial reference. Inference first checks predictions for up to 16 variants against stored allele counts.
+Tests cover one-based coordinates, indels, strand averaging, matched shuffles, cache validation, AAQ ties and its minimum quantile, threshold inclusivity, direction outside peaks, half-open interval boundaries, reference-allele spans, fold cancellation, reordered variants, and missing folds. Peak inference can be checked with `score_peaks.py --benchmark-batches 1` and its required model/reference arguments; benchmark mode does not publish a partial reference. Inference first checks predictions for up to 16 variants against stored allele counts.
 
 ## References
 
