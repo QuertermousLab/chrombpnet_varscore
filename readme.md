@@ -43,6 +43,8 @@ chr1	3409348	C	A	rs2493298
 
 Other environment overrides are `CHROMBPNET_PYTHON`, `CHROMBPNET_GPU_MAX_USED_MB` (default 2000), and `CHROMBPNET_PEAK_BATCH_SIZE` (default 64). Set `CHROMBPNET_SKIP_SHAP=1` to skip SHAP and plots, or `CHROMBPNET_SKIP_PLOTS=1` to skip only plots. GPU selection respects `CUDA_VISIBLE_DEVICES`.
 
+Use `--legacy-output` with `run_analysis.sh` or `score_variants.py` for older notebooks that require uncompressed shuffled TSVs or a stored `projected_shap/seq` dataset.
+
 The background samples 10 × the number of variants with replacement, with seed 1234 for sampling and shuffling. Each fold uses identical variant and seed pairs. Counts DeepSHAP uses 20 dinucleotide references and a fixed seed of 1234. Archived SHAP plots can differ because the legacy scorer drew unseeded references. SHAP values do not enter the significance rule.
 
 ## AAQ and primary significance
@@ -79,7 +81,9 @@ IPS = mean(abs(fold logfc)) * mean(fold JSD) * mean(fold AAQ)
 ```text
 output_dir/
   fold_0.variant_scores.tsv          # Allele count and profile effects, through fold_4
-  fold_0.variant_scores.shuffled.tsv # Matched background for empirical tests
+  fold_0.variant_scores.shuffled.tsv.gz  # Matched background for empirical tests
+  fold_0.variant_predictions.h5      # Counts and profiles for replotting
+  fold_0.variant_shap.counts.h5      # Optional sequences and full SHAP values
   fold_0.peak_scores.tsv             # Full peak-reference count predictions
   fold_0.peak_scores.tsv.json        # Cache signatures and checksum
   fold_0.AAQ.tsv                     # Per-fold variant AAQ
@@ -90,6 +94,14 @@ output_dir/
 ```
 
 The runner publishes an ensemble only after all five folds succeed. Missing folds, inconsistent variants, non-finite scores, or mismatched backgrounds fail explicitly. Peak-reference caches are verified against model/reference signatures and output checksums. Scoring caches are invalidated when their recorded inputs change. Old output files may remain after a failed rerun; check the exit status and provenance before using results.
+
+### Storage and compatibility
+
+The default stores `raw/seq` and `shap/seq` once. The plotter reconstructs projected scores by multiplying the one-hot sequence by the SHAP values for the displayed window. It also reads archived files with stored projections. For full arrays in either format, use `read_projected_shap(handle)` from `plot_snps.py` with an open h5py file.
+
+`filter_snps.py` accepts plain and gzip-compressed backgrounds in the same ensemble. When both versions exist for one fold, it checks the scoring marker to identify the current file. Use separate directories for unrelated runs.
+
+After all five folds, aggregation and any requested plots finish successfully, the runner removes leftover scoring `.tmp` files and, in compact mode, plain backgrounds identical to the decompressed gzip output. It keeps variant predictions, SHAP, peak caches, fold scores, logs, plots and provenance for reuse. A failed run skips this cleanup.
 
 Existing scores can be summarized without GPU inference:
 

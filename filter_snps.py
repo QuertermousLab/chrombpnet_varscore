@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import numpy as np
 import pandas as pd
+from score_storage import background_path
 
 RULE = 'ABS(logfc) >= 0.25 AND active_allele_quantile >= 0.05 AND (in_peak OR (NOT in_peak AND logfc > 0))'
 
@@ -94,7 +95,7 @@ def mean_filter_sig_snp(base_dir, cluster_name, output_dir, models_dir, peak_pre
         df[['variant_id', 'active_allele_quantile']].to_csv(output / f'fold_{fold}.AAQ.tsv', sep='\t', index=False)
         observed.append(df)
         sources.extend(fingerprint(p) for p in [score_path, peak_path, pred_path])
-        null_path = base / f'fold_{fold}.variant_scores.shuffled.tsv'
+        null_path = background_path(base, fold)
         if null_path.exists():
             null = pd.read_csv(null_path, sep='\t')
             if not np.isfinite(null[numeric].to_numpy(dtype=float)).all():

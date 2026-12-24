@@ -92,7 +92,8 @@ def write_shap(path, args, engine, device, variants, genome):
         ids = variants.variant_id.tolist()
         handle.create_dataset("variant_ids", data=ids + ids, dtype=h5py.string_dtype())
         handle["alleles"] = np.repeat([0, 1], n)
-        for key in ("raw", "shap", "projected_shap"):
+        keys = ("raw", "shap", "projected_shap") if args.legacy_output else ("raw", "shap")
+        for key in keys:
             handle.create_dataset(key + "/seq", shape=(2 * n, 4, width),
                                   dtype="i1" if key == "raw" else "f2", compression="gzip", compression_opts=4)
         # Attribute one sequence (20 reference pairs) per JAX step to bound L4 memory.
@@ -108,7 +109,8 @@ def write_shap(path, args, engine, device, variants, genome):
                 index = slice(offset + start, offset + start + len(rows))
                 handle["raw/seq"][index] = x.transpose(0, 2, 1)
                 handle["shap/seq"][index] = scores.transpose(0, 2, 1).astype(np.float16)
-                handle["projected_shap/seq"][index] = (x * scores).transpose(0, 2, 1).astype(np.float16)
+                if args.legacy_output:
+                    handle["projected_shap/seq"][index] = (x * scores).transpose(0, 2, 1).astype(np.float16)
 
 
 def cached(marker, inputs, paths):
@@ -137,9 +139,10 @@ def run_fold(args):
     def output(suffix):
         return args.prefix.with_name(args.prefix.name + "." + suffix)
 
-    key = {"files": signature(args, Path(__file__), args.variants), "runtime": settings(args), "seed": SEED}
+    key = {"files": signature(args, Path(__file__), args.variants), "runtime": settings(args),
+           "seed": SEED, "legacy_output": args.legacy_output}
     scores = output("variant_scores.tsv")
-    null = output("variant_scores.shuffled.tsv")
+    null = output("variant_scores.shuffled.tsv" if args.legacy_output else "variant_scores.shuffled.tsv.gz")
     predictions = output("variant_predictions.h5")
     marker = output("scoring.complete")
     with Fasta(str(args.genome), rebuild=False) as genome:
@@ -150,7 +153,8 @@ def run_fold(args):
                 observed = score_table(variants, model, genome, 16, handle.create_group("observed"))
             add_pvalues(observed, background)
             observed.to_csv(output("variant_scores.tsv.tmp"), sep="\t", index=False)
-            background.to_csv(output("variant_scores.shuffled.tsv.tmp"), sep="\t", index=False)
+            compression = None if args.legacy_output else {"method": "gzip", "compresslevel": 4, "mtime": 0}
+            background.to_csv(null.with_name(null.name + ".tmp"), sep="\t", index=False, compression=compression)
             publish(marker, key, [scores, null, predictions])
         else:
             print("Reusing verified variant scores")
@@ -174,6 +178,8 @@ def main():
     parser.add_argument("--prefix", type=Path, required=True)
     parser.add_argument("--batch-size", type=positive, default=64, help="Peak prediction batch size")
     parser.add_argument("--skip-shap", action="store_true")
+    parser.add_argument("--legacy-output", action="store_true",
+                        help="Write plain background TSVs and include projected_shap/seq")
     parser.set_defaults(benchmark_batches=0)
     run_fold(parser.parse_args())
 

@@ -1,5 +1,6 @@
 """Check the scoring conventions with small synthetic inputs, without a GPU."""
 
+import gzip
 import tempfile
 import unittest
 from pathlib import Path
@@ -86,7 +87,13 @@ class MetricTests(unittest.TestCase):
             def aggregate():
                 return mean_filter_sig_snp(root, "panel", root, root).iloc[0]
 
+            original = aggregate()
+            for i in (0, 2):
+                plain = root / f"fold_{i}.variant_scores.shuffled.tsv"
+                plain.with_suffix(".tsv.gz").write_bytes(gzip.compress(plain.read_bytes()))
+                plain.unlink()
             result = aggregate()
+            pd.testing.assert_series_equal(original, result, check_exact=True)
             self.assertAlmostEqual(result.logfc, 0.1)
             self.assertFalse(result.significant)
             self.assertEqual(result.active_allele_quantile, 0.5)

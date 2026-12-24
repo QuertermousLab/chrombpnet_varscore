@@ -3,21 +3,24 @@
 set -euo pipefail
 
 usage() {
-    echo "Usage: bash $0 [-j|--cpus N] [--engine NAME] [--device cuda|cpu] <snp_file> <models_dir> <output_dir>"
+    echo "Usage: bash $0 [-j|--cpus N] [--engine NAME] [--device cuda|cpu] [--legacy-output] <snp_file> <models_dir> <output_dir>"
     echo "Defaults: --engine jax --device cuda --cpus 8"
+    echo "  --legacy-output  Store projected SHAP and plain shuffled TSVs for older readers"
     exit "${1:-2}"
 }
 
 cpus=${CHROMBPNET_CPUS:-8}
 engine=${CHROMBPNET_ENGINE:-jax}
 device=${CHROMBPNET_DEVICE:-cuda}
-options=$(getopt -o j:h -l cpus:,engine:,device:,help -- "$@") || usage
+extra=()
+options=$(getopt -o j:h -l cpus:,engine:,device:,legacy-output,help -- "$@") || usage
 eval "set -- $options"
 while true; do
     case "$1" in
         -j|--cpus) cpus=$2 ;;
         --engine) engine=$2 ;;
         --device) device=$2 ;;
+        --legacy-output) extra+=(--legacy-output); shift; continue ;;
         -h|--help) usage 0 ;;
         --) shift; break ;;
         *) usage ;;
@@ -73,7 +76,6 @@ export OMP_NUM_THREADS="$cpus" OPENBLAS_NUM_THREADS="$cpus" MKL_NUM_THREADS="$cp
 export NUMBA_NUM_THREADS="$cpus" NUMEXPR_NUM_THREADS="$cpus" TF_NUM_INTRAOP_THREADS="$cpus"
 export TF_NUM_INTEROP_THREADS=1 XLA_PYTHON_CLIENT_PREALLOCATE=false MPLBACKEND=Agg
 echo "Scoring with $engine on $device, CPU limit $cpus ($cpu_list)"
-extra=()
 if [[ ${CHROMBPNET_SKIP_SHAP:-0} == 1 ]]; then extra+=(--skip-shap); fi
 run_fold() {
     local fold=$1 gpu=$2 prefix="$output_dir/fold_$1"
@@ -143,3 +145,4 @@ if [[ ${CHROMBPNET_SKIP_SHAP:-0} != 1 && ${CHROMBPNET_SKIP_PLOTS:-0} != 1 ]]; th
     "$python_bin" -u "$script_dir/plot_snps.py" -s "$snp_file" -d "$output_dir" -c "$label" \
         -o "$output_dir/plots" --cpus "$cpus"
 fi
+"$python_bin" "$script_dir/score_storage.py" "$output_dir" "${extra[@]}"

@@ -15,6 +15,28 @@ import logomaker
 from multiprocessing import Pool
 
 plt.rcParams.update({'xtick.labelsize': 15, 'ytick.labelsize': 15})
+FLANK = 150
+
+
+def read_projected_shap(handle, flank=None):
+    """Return (alleles, bases, positions) from either SHAP layout."""
+    stored = handle.get("projected_shap/seq")
+    values = stored if stored is not None else handle["shap/seq"]
+    if values.ndim != 3 or values.shape[1] != 4:
+        raise ValueError("Expected four SHAP channels per sequence")
+    window = slice(None)
+    if flank is not None:
+        center = values.shape[2] // 2
+        if center < flank:
+            raise ValueError("SHAP sequence is shorter than the plot window")
+        window = slice(center - flank, center + flank)
+    if stored is not None:
+        return stored[:, :, window]
+    raw = handle["raw/seq"]
+    if raw.shape != values.shape:
+        raise ValueError("Raw sequences and SHAP scores have different shapes")
+    # Multiplication by a one-hot mask preserves the stored float16 values.
+    return raw[:, :, window] * values[:, :, window]
 
 def softmax(x, temp=1):
     norm_x = x - np.max(x, axis=1, keepdims=True)
@@ -31,7 +53,7 @@ def plot_single_variant(args_tuple):
 
     center_shap = a1_shap_single.shape[0] // 2
     center_pred = a1_pred_single.shape[0] // 2
-    flank = 150
+    flank = FLANK
     
     try:
         a1_shap = a1_shap_single[center_shap-flank:center_shap+flank]
@@ -141,7 +163,7 @@ def main():
                     expected = np.tile(shap_inputs.variant_id.to_numpy(), 2)
                     if not np.array_equal(ids.asstr()[:], expected):
                         raise ValueError(f"SHAP variant order differs in {fold}")
-                seq_shap = h['projected_shap/seq'][:].transpose(0, 2, 1)
+                seq_shap = read_projected_shap(h, FLANK).transpose(0, 2, 1)
                 if len(c1) != len(shap_inputs) or len(seq_shap) != len(shap_inputs) * 2:
                     raise ValueError(f"Incomplete predictions or SHAP scores in {fold}")
 
